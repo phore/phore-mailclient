@@ -115,33 +115,71 @@ The [connection example](examples/api/connect-mail-client.php) loads
 [examples/api/mailbox.yaml](examples/api/mailbox.yaml) by default. Set
 `MAIL_CONFIG_FILE=/etc/my-app/mailbox.yaml` to use another file.
 
-## Automatic and manual flags
+## Explicit access and drafts
 
-`MailClient::connect(...)` defaults to `mode: 'automatic'`. Use `mode: 'manual'`
-for explicit flag management. Mode changes affect future operations only:
+`peek()`, `inspect()`, `search()` and `readBody()` never set Seen.
+`get()` and `listNew()` retain optional automatic Seen behavior; use
+`mode: 'manual'` or `setAutomaticMode(false)` for explicit flag management.
+The only automatic action override is `seen`.
 
-```php
-$client->setAutomaticMode(false);              // all automatic flags off
-$client->setAutomaticMode(true);               // all on; resets overrides
-$client->setAutomaticMode(false, 'seen');      // only automatic Seen off
-$client->setAutomaticMode(false, 'answered');
-$client->setAutomaticMode(true, 'forwarded');  // can also enable one in manual mode
-$enabled = $client->isAutomatic('seen');
-```
+Saving a draft never sets Answered or Forwarded on its source. Use
+`markAnswered()` or `markForwarded()` explicitly after the workflow's actual
+delivery condition. A saved draft is not proof of sending.
 
-| Action | Automatic behavior |
+Client construction never creates managed folders. Call
+`provisionManagedFolders()` explicitly during application setup when wanted.
+`checkAccess(['INBOX', 'Sent', 'Drafts'])` uses EXAMINE and, when supported,
+MYRIGHTS. It never writes probe messages or flags. Missing folders fail;
+servers without ACL report unknown (`null`) write, append and flag rights.
+
+## Search and read only what is needed
+
+[Complete example](examples/api/read-mailbox.php).
+
+| Method | Result |
 |---|---|
-| `get()` / `listNew()` | Mark successfully read messages `\Seen` |
-| Save a derived reply/reply-all draft | Mark its server-side source `\Answered` after successful storage |
-| Save a derived forward draft | Mark its server-side source `$Forwarded` after successful storage |
-| Local composition, internal reads, attachment access | No automatic flags |
+| `search(folder, query, cursor, limit, maxReadBytes)` | Header metadata, compact cursor, no bodies |
+| `inspect(id, maxReadBytes)` | Headers, flags, size and attachment descriptors |
+| `readBody(id, cursor, lineCount, maxBytes, maxReadBytes)` | UTF-8 text window with continuation |
+| `downloadAttachment(id, attachmentId, maxBytes, maxReadBytes)` | Selected attachment stream and charged bytes |
 
-Explicit `markRead`, `markUnread`, `markAnswered`, `markForwarded`, `addFlag`,
-`removeFlag` remain available in both modes. Automatic Answered/Forwarded means
-**a draft has been saved**, not that mail was sent. Disable these actions if your
-workflow reserves the flags for actual sending. Saving and setting the source flag
-are separate IMAP operations: if the latter fails, the exception names the saved
-draft ID; retry the same Email to finish without duplicating the draft.
+Search accepts `from`, `to`, `cc`, `bcc`, `recipients` (To/Cc/Bcc), and
+`participants` (From/To/Cc/Bcc) address lists. Entries within a field are ORed;
+fields are ANDed. Nested `scope` adds an application-owned AND group.
+Server substring matches are checked again against parsed exact addresses.
+`subject` is a substring; `messageId` and `inReplyTo` require exact headers.
+`since` is inclusive and `before` exclusive on the server's internal date.
+
+Search scans bounded UID windows, newest first. Empty result pages may still
+have `hasMore: true`; continue the cursor when completeness matters.
+A cursor binds the query, folder and UIDVALIDITY. Messages arriving after
+the first page's UID boundary appear in a new search.
+
+Body reads default to ten lines and 8192 content bytes. All quoted, forwarded
+and signature text remains reachable. Plaintext is preferred over its HTML
+alternative; HTML-only messages use a streaming text view preserving nested
+blockquote markers. MIME transfer and charset decoding continue across chunks.
+A byte boundary can split a logical line, but never a UTF-8 character.
+No source body is downloaded in full just to produce its first page.
+
+`maxBytes` limits the content field; tool adapters must also budget metadata and
+JSON escaping. `maxReadBytes` bounds charged source/decoder work, including
+lookahead. `bytesRead` includes header/structure payload and MIME input plus
+decoded output, not TLS/IMAP framing. The response distinguishes `page`, `end`
+and `read_budget` through `stopReason`. A read-budget stop has a continuation
+and never pretends that the message ended. Hard invalid-MIME or 25 MB cumulative
+body-decoder limits raise an exception.
+
+Cursors live only in their MailClient instance (up to 128 retained tokens).
+Replaying a retained cursor returns the same page. They are not authorization
+grants: a consumer must enforce its account/folder/address policy on every call.
+No database, mailbox index or persistent body cache is introduced.
+
+`peek()` and sync/list results hold lazy Body values. Direct
+`body()->text()/html()/markdown()` still deliberately loads a complete body.
+Use paginated reads for constrained agent access. Attachments are descriptors
+until selected explicitly; the returned download stream must be closed.
+
 
 ## Stateless mailbox primitives
 

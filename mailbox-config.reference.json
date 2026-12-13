@@ -76,7 +76,7 @@
             "type": "object<string,string>",
             "required": false,
             "default": {},
-            "description": "Application-owned folder aliases mapped to exact nonempty IMAP folder names. Aliases start with a letter and contain only letters, digits, underscore, dot or hyphen. Every configured target is checked when MailClient is created; missing target folders are created before the client is returned. Use MailClient::managedFolder(alias) to resolve an alias. Unknown aliases fail before a move.",
+            "description": "Application-owned folder aliases mapped to exact nonempty IMAP folder names. Aliases start with a letter and contain only letters, digits, underscore, dot or hyphen. Client construction never creates folders. Call MailClient::provisionManagedFolders() explicitly when folder setup is wanted. managedFolder(alias) resolves an alias; unknown aliases fail before a move.",
             "example": {
                 "customers": "Customers",
                 "invoices": "Invoices",
@@ -126,7 +126,7 @@
                 "automatic",
                 "manual"
             ],
-            "description": "Automatic mode enables automatic Seen and source Answered/Forwarded flags. Manual mode requires explicit flag actions.",
+            "description": "Automatic mode enables Seen changes only for get() and listNew(). peek(), inspect(), search() and readBody() never change flags. Saving drafts never changes source Answered/Forwarded flags; use explicit flag actions.",
             "example": "manual"
         }
     }

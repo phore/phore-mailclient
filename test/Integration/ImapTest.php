@@ -54,12 +54,14 @@ final class ImapTest extends TestCase
         self::assertContains('\\Seen',$auto->get($source->id())->flags());
         $auto->markUnread($source); self::assertNotContains('\\Seen',$manual->get($source->id())->flags());
         $auto->saveDraft($auto->reply($source,markdown:'Automatic reply'));
+        self::assertNotContains('\\Answered',$manual->get($source->id())->flags());
+        $auto->markAnswered($source);
         self::assertContains('\\Answered',$manual->get($source->id())->flags());
-        $auto->setAutomaticMode(false,'forwarded');
         $auto->saveDraft($auto->forward($source,to:'third@example.org'));
         self::assertNotContains('$Forwarded',$manual->get($source->id())->flags());
-        $auto->setAutomaticMode(true,'forwarded');
         $auto->saveDraft($auto->forward($source,to:'third@example.org'));
+        self::assertNotContains('$Forwarded',$manual->get($source->id())->flags());
+        $auto->markForwarded($source);
         self::assertContains('$Forwarded',$manual->get($source->id())->flags());
         $auto->setAutomaticMode(false); self::assertFalse($auto->isAutomatic('seen'));
         $starred = $auto->addFlag($source,'\\Flagged'); self::assertContains('\\Flagged',$starred->flags());
@@ -171,4 +173,39 @@ final class ImapTest extends TestCase
         $flags = $manual->get($source->id())->flags();
         self::assertNotContains('\\Answered',$flags); self::assertNotContains('\\Seen',$flags);
     }
+    public function testScopedHeaderSearchAndPartialBodiesAgainstDovecot(): void
+    {
+        $client = $this->client();
+        $draft = (new Email(from: 'paged@example.org', to: 'me@example.org', subject: 'Paged Grüße'))
+            ->withMarkdown(str_repeat("Grüße aus Köln.\n\n> Alte Frage\n\nAntwort darunter.\n\n", 30))
+            ->attach(Attachment::fromBytes('note.txt', 'text/plain', 'selected attachment'));
+        $saved = $client->saveDraft($draft);
+        $page = $client->search('Drafts', [
+            'participants' => ['paged@example.org'],
+            'subject' => 'Grüße',
+            'scope' => ['messageId' => $saved->messageId()],
+        ]);
+        self::assertCount(1, $page['messages']);
+        $metadata = $page['messages'][0];
+        self::assertSame($saved->id(), $metadata['id']);
+        self::assertSame(['paged@example.org'], $metadata['from']);
+        $cursor = null;
+        $actual = '';
+        do {
+            $body = $client->readBody($saved->id(), $cursor, lineCount: 2, maxBytes: 47, maxReadBytes: 4096);
+            $actual .= $body['content'];
+            $cursor = $body['nextCursor'];
+        } while ($body['hasMore']);
+        self::assertSame($saved->body()->text(), $actual);
+        $download = $client->downloadAttachment($saved->id(), $metadata['attachments'][0]['id']);
+        try {
+            self::assertSame('selected attachment', stream_get_contents($download['stream']));
+            self::assertGreaterThan(0, $download['bytesRead']);
+        } finally {
+            fclose($download['stream']);
+        }
+        self::assertNotContains('\\Seen', $client->inspect($saved->id())['flags']);
+        self::assertTrue($client->checkAccess(['Drafts'])['Drafts']['read']);
+    }
+
 }

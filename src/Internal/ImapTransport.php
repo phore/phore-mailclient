@@ -9,7 +9,7 @@ use Webklex\PHPIMAP\Connection\Protocols\ImapProtocol;
 use Webklex\PHPIMAP\Connection\Protocols\Response;
 
 /** @internal Uses Webklex's pure PHP protocol with explicit UID and PEEK commands. */
-final class ImapTransport implements SyncTransport
+final class ImapTransport implements SyncTransport, PagedTransport
 {
     private Client $client;
     private ImapProtocol $protocol;
@@ -85,7 +85,22 @@ final class ImapTransport implements SyncTransport
         foreach ($criteria as $key => $value) {
             if ($key === 'after') { $tokens[] = 'UID'; $tokens[] = ((int)$value + 1) . ':*'; }
             elseif ($key === 'messageId') { $tokens[] = 'HEADER'; $tokens[] = 'Message-ID'; $tokens[] = $this->protocol->escapeString(Headers::validate($value)); }
-            else { throw new \InvalidArgumentException('Unsupported search criterion.'); }
+            elseif ($key === 'uidRange') {
+                if (!is_array($value) || count($value) !== 2 || !is_int($value[0]) || !is_int($value[1])
+                    || $value[0] < 1 || $value[1] < $value[0] || $value[1] > 4294967295) {
+                    throw new \InvalidArgumentException('Invalid bounded UID search range.');
+                }
+                $tokens[] = 'UID';
+                $tokens[] = $value[0] . ':' . $value[1];
+            } elseif ($key === 'query') {
+                $tokens = [...$tokens, ...SearchQuery::tokens(
+                    SearchQuery::normalize($value),
+                    fn (string $text): string => $this->protocol->escapeString($text),
+                )];
+            } else { throw new \InvalidArgumentException('Unsupported search criterion.'); }
+        }
+        if (isset($criteria['query']) && preg_match('/[^\\x00-\\x7f]/', json_encode($criteria['query'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR))) {
+            $tokens = ['CHARSET', 'UTF-8', ...$tokens];
         }
         $ids = array_map('intval', $this->protocol->search($tokens ?: ['ALL'])->validatedData());
         sort($ids, SORT_NUMERIC);
@@ -131,6 +146,49 @@ final class ImapTransport implements SyncTransport
         }
         throw new RuntimeException('Server did not return the requested MIME part.');
     }
+    public function readPart(int $uid, string $section, int $offset, int $length): string
+    {
+        if ($offset < 0 || $length < 1 || $length > 1048576
+            || !preg_match('/^[1-9][0-9]*(?:\.[1-9][0-9]*)*$/D', $section)) {
+            throw new \InvalidArgumentException('Invalid partial MIME section, offset or length.');
+        }
+        $data = $this->fetch($uid, 'UID BODY.PEEK[' . $section . ']<' . $offset . '.' . $length . '>');
+        foreach ($data as $key => $value) {
+            if (str_starts_with(strtoupper((string) $key), 'BODY[')) {
+                if (!is_string($value) || strlen($value) > $length) {
+                    throw new RuntimeException('Partial MIME response exceeds requested byte count.');
+                }
+                return $value;
+            }
+        }
+        throw new RuntimeException('Server omitted requested partial MIME section: ' . $section);
+    }
+
+    public function checkAccess(string $folder): array
+    {
+        $this->select($folder);
+        $capabilities = array_map('strtoupper', $this->protocol->getCapabilities()->validatedData());
+        $result = ['read' => true, 'write' => null, 'append' => null, 'flags' => null,
+            'reason' => 'Server does not advertise ACL; write permissions are unknown.'];
+        if (!in_array('ACL', $capabilities, true)) {
+            return $result;
+        }
+        $wire = $this->protocol->escapeString(mb_convert_encoding($folder, 'UTF7-IMAP', 'UTF-8'));
+        $response = $this->protocol->requestAndResponse('MYRIGHTS', [$wire], true);
+        $response->validate();
+        if (!preg_match('/^\* MYRIGHTS\s+(?:"(?:[^"\\\\]|\\\\.)*"|\S+)\s+([a-z]*)\s*$/mi',
+            self::lines($response), $match)) {
+            $result['reason'] = 'Server omitted a usable MYRIGHTS response.';
+            return $result;
+        }
+        $rights = $match[1];
+        $result['append'] = str_contains($rights, 'i');
+        $result['flags'] = str_contains($rights, 'w') && str_contains($rights, 's');
+        $result['write'] = $result['append'] || $result['flags'];
+        $result['reason'] = null;
+        return $result;
+    }
+
     private function fetch(int $uid, string $fields): array
     {
         // Webklex 6.2 misparses quoted strings immediately followed by ')'.

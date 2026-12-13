@@ -176,12 +176,13 @@ final class ImapTest extends TestCase
     public function testScopedHeaderSearchAndPartialBodiesAgainstDovecot(): void
     {
         $client = $this->client();
-        $draft = (new Email(from: 'paged@example.org', to: 'me@example.org', subject: 'Paged Unicode'))
+        $draft = (new Email(from: 'paged@example.org', to: 'me@example.org', subject: 'Paged Grüße'))
             ->withMarkdown(str_repeat("Grüße aus Köln.\n\n> Alte Frage\n\nAntwort darunter.\n\n", 30))
             ->attach(Attachment::fromBytes('note.txt', 'text/plain', 'selected attachment'));
         $saved = $client->saveDraft($draft);
         $page = $client->search('Drafts', [
             'participants' => ['paged@example.org'],
+            'subject' => 'Grüße',
             'scope' => ['messageId' => $saved->messageId()],
         ]);
         self::assertCount(1, $page['messages']);

@@ -492,7 +492,8 @@ final class MailClient
         $state = $cursor === null ? null : $this->cursorState($cursor, 'body', $id);
         if ($state !== null && isset($state['result'])) {
             if (strlen($state['result']['content']) > $maxBytes
-                || substr_count($state['result']['content'], "\n") > $lineCount) {
+                || substr_count($state['result']['content'], "\n")
+                    + (str_ends_with($state['result']['content'], "\n") || $state['result']['content'] === '' ? 0 : 1) > $lineCount) {
                 throw new InvalidArgumentException('Body cursor replay requires its original output window.');
             }
             return array_replace($state['result'], ['bytesRead' => 0]);

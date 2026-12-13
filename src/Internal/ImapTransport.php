@@ -99,6 +99,9 @@ final class ImapTransport implements SyncTransport, PagedTransport
                 )];
             } else { throw new \InvalidArgumentException('Unsupported search criterion.'); }
         }
+        if (isset($criteria['query']) && preg_match('/[^\\x00-\\x7f]/', json_encode($criteria['query'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR))) {
+            $tokens = ['CHARSET', 'UTF-8', ...$tokens];
+        }
         $ids = array_map('intval', $this->protocol->search($tokens ?: ['ALL'])->validatedData());
         sort($ids, SORT_NUMERIC);
         // n:* can include the current highest UID when n exceeds it.

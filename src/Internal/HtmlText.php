@@ -17,6 +17,7 @@ final class HtmlText
     private bool $lineStart = true;
     private bool $space = false;
     private bool $pre = false;
+    private array $links = [];
 
     public function feed(string $html, bool $final = false): string
     {
@@ -78,7 +79,23 @@ final class HtmlText
                         if (in_array($name, ['br', 'p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'pre', 'blockquote'], true)) {
                             $emit("\n");
                         }
-                        if ($name === 'blockquote') {
+                        if ($name === 'a') {
+                            if ($closing) {
+                                $target = array_pop($this->links);
+                                if (is_string($target) && $target !== '') {
+                                    $emit(' <' . $target . '>');
+                                }
+                            } else {
+                                if (count($this->links) >= 32) {
+                                    throw new RuntimeException('HTML link nesting exceeds mailbox text limit.');
+                                }
+                                $target = '';
+                                if (preg_match('~\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))~i', $this->tag, $href)) {
+                                    $target = html_entity_decode(($href[1] ?? '') ?: (($href[2] ?? '') ?: ($href[3] ?? '')), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                                }
+                                $this->links[] = $target;
+                            }
+                        } elseif ($name === 'blockquote') {
                             $this->quoteDepth = max(0, $this->quoteDepth + ($closing ? -1 : 1));
                             if ($this->quoteDepth > 32) {
                                 throw new RuntimeException('HTML quotation nesting exceeds mailbox text limit.');

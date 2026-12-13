@@ -89,7 +89,7 @@ final class PagedMailboxTest extends TestCase
     {
         $html = '<html><head><style>body{color:red}</style></head><body><p>Hallo &amp; Grüße</p>'
             . '<blockquote>Alte Frage<blockquote>Ältere Frage</blockquote></blockquote>'
-            . '<p>Antwort dazwischen</p><p>Weitergeleitete Nachricht</p></body></html>';
+            . '<p>Antwort dazwischen</p><p><a href="https://example.org/doc">Unterlagen</a></p><p>Weitergeleitete Nachricht</p></body></html>';
         $transport = $this->createMock(PagedTransport::class);
         $transport->method('select')->willReturn(['uidvalidity' => 7, 'uidnext' => 2]);
         $transport->method('metadata')->willReturn([
@@ -109,7 +109,7 @@ final class PagedMailboxTest extends TestCase
             $cursor = $page['nextCursor'];
         } while ($page['hasMore']);
         self::assertSame(
-            "Hallo & Grüße\n> Alte Frage\n> > Ältere Frage\nAntwort dazwischen\nWeitergeleitete Nachricht\n",
+            "Hallo & Grüße\n> Alte Frage\n> > Ältere Frage\nAntwort dazwischen\nUnterlagen <https://example.org/doc>\nWeitergeleitete Nachricht\n",
             $actual,
         );
     }

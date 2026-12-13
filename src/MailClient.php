@@ -413,13 +413,16 @@ final class MailClient
             throw new RuntimeException('Stale search UIDVALIDITY; restart mailbox search.');
         }
         if ($state !== null && isset($state['result'])) {
-            return $state['result'];
+            if (count($state['result']['messages']) > $limit) {
+                throw new InvalidArgumentException('Search cursor replay requires its original result limit.');
+            }
+            return array_replace($state['result'], ['bytesRead' => 0]);
         }
         if (!isset($status['uidnext']) || (int) $status['uidnext'] < 1) {
             throw new RuntimeException('Mailbox search requires UIDNEXT from EXAMINE: ' . $folder);
         }
         $upper = $state['upper'] ?? ((int) $status['uidnext'] - 1);
-        $lower = max(1, $upper - 255);
+        $lower = max(1, $upper - min(256, intdiv($maxReadBytes, 16)) + 1);
         $messages = [];
         $used = 0;
         $reason = 'page';
@@ -427,6 +430,7 @@ final class MailClient
             $uids = $this->transport->search(['uidRange' => [$lower, $upper], 'query' => $query]);
             $uids = array_values(array_filter($uids, static fn (int $uid): bool => $uid >= $lower && $uid <= $upper));
             rsort($uids, SORT_NUMERIC);
+            $used += strlen(implode(' ', $uids));
             $nextUpper = $lower - 1;
             foreach ($uids as $uid) {
                 if (count($messages) >= $limit || $maxReadBytes - $used < 1024) {
@@ -451,7 +455,7 @@ final class MailClient
         ]) : null;
         $result = ['messages' => $messages, 'hasMore' => $more, 'nextCursor' => $next,
             'bytesRead' => $used, 'stopReason' => $more ? $reason : 'end'];
-        if ($cursor !== null) {
+        if ($cursor !== null && isset($this->pageCursors[$cursor])) {
             $this->pageCursors[$cursor]['result'] = $result;
         }
         return $result;
@@ -487,7 +491,11 @@ final class MailClient
         $this->selectReference($ref);
         $state = $cursor === null ? null : $this->cursorState($cursor, 'body', $id);
         if ($state !== null && isset($state['result'])) {
-            return $state['result'];
+            if (strlen($state['result']['content']) > $maxBytes
+                || substr_count($state['result']['content'], "\n") > $lineCount) {
+                throw new InvalidArgumentException('Body cursor replay requires its original output window.');
+            }
+            return array_replace($state['result'], ['bytesRead' => 0]);
         }
         $meta = $this->transport->metadata($ref->uid);
         if (($meta['UID'] ?? 0) != $ref->uid) {
@@ -495,7 +503,7 @@ final class MailClient
         }
         $structure = json_encode($meta['BODYSTRUCTURE'] ?? [], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
         $fingerprint = hash('sha256', $structure);
-        $used = strlen($structure);
+        $used = strlen(json_encode($meta, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
         if ($used + 16 >= $maxReadBytes) {
             throw new RuntimeException('Message structure exceeds body read budget: ' . $id);
         }
@@ -512,12 +520,21 @@ final class MailClient
         } else {
             $reader = $state['reader'];
         }
-        $page = $reader->page($lineCount, $maxBytes, $maxReadBytes - $used);
+        try {
+            $page = $reader->page($lineCount, $maxBytes, $maxReadBytes - $used);
+        } catch (\Throwable $error) {
+            foreach ($this->pageCursors as $token => $entry) {
+                if (($entry['reader'] ?? null) === $reader) {
+                    unset($this->pageCursors[$token]);
+                }
+            }
+            throw $error;
+        }
         $page['bytesRead'] += $used;
         $page['nextCursor'] = $page['hasMore'] ? $this->storeCursor([
             'kind' => 'body', 'key' => $id, 'fingerprint' => $fingerprint, 'reader' => $reader,
         ]) : null;
-        if ($cursor !== null) {
+        if ($cursor !== null && isset($this->pageCursors[$cursor])) {
             $this->pageCursors[$cursor]['result'] = $page;
         }
         return $page;

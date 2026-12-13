@@ -22,7 +22,7 @@ if ($action === 'trash' && ($argv[3] ?? '') !== '--confirm') {
 
 /** @var MailClient $mailClient */
 $mailClient = require __DIR__ . '/connect-mail-client.php';
-$email = $mailClient->get($emailId);
+$email = $mailClient->peek($emailId);
 
 // Common actions are conveniences over addFlag()/removeFlag().
 // All return a refreshed Email; the original object is an immutable snapshot.

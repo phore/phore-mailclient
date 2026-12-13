@@ -14,9 +14,9 @@ final class MailClientTest extends TestCase
         $client = new MailClient($transport,'account',from:'me@example.org');
         self::assertTrue($client->isAutomatic());
         $client->setAutomaticMode(false,'seen');
-        self::assertFalse($client->isAutomatic('seen')); self::assertTrue($client->isAutomatic('answered'));
-        $client->setAutomaticMode(false)->setAutomaticMode(true,'forwarded');
-        self::assertFalse($client->isAutomatic('answered')); self::assertTrue($client->isAutomatic('forwarded'));
+        self::assertFalse($client->isAutomatic('seen'));
+        $client->setAutomaticMode(false)->setAutomaticMode(true,'seen');
+        self::assertTrue($client->isAutomatic('seen'));
         $client->setAutomaticMode(true); self::assertTrue($client->isAutomatic('seen'));
         $source = new Email(from:'other@example.org');
         self::assertNull($client->reply($source)->id()); self::assertNull($client->forward($source)->id());
@@ -65,6 +65,7 @@ final class MailClientTest extends TestCase
             'customers'=>'Customers',
             'errors'=>'Automation/Errors',
         ]);
+        $client->provisionManagedFolders();
         self::assertSame('Customers',$client->managedFolder('customers'));
         self::assertSame('Automation/Errors',$client->managedFolder('errors'));
         self::assertSame(['customers'=>'Customers','errors'=>'Automation/Errors'],$client->managedFolders());

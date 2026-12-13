@@ -12,12 +12,17 @@ use Phore\MailClient\Internal\Reference;
 use Phore\MailClient\Internal\Transport;
 use Phore\MailClient\Internal\SyncTransport;
 use Phore\MailClient\Internal\SyncCursor;
+use Phore\MailClient\Internal\PagedTransport;
+use Phore\MailClient\Internal\SearchQuery;
+use Phore\MailClient\Internal\BodyReader;
 
 final class MailClient
 {
     public const MODE_AUTOMATIC = 'automatic';
     public const MODE_MANUAL = 'manual';
     private const MAX_BYTES = 25_000_000;
+    /** @var array<string,array<string,mixed>> Ephemeral cursors; never persisted mailbox history. */
+    private array $pageCursors = [];
     private MessageDefaults $defaults;
     private ?EmailAddress $from;
     private array $automaticActions = [];
@@ -51,7 +56,6 @@ final class MailClient
         $this->defaults = new MessageDefaults($messageDefaults);
         $this->managedFolders = self::validateManagedFolders($managedFolders);
         $this->automationFlags = self::validateAutomationFlags($automationFlags);
-        $this->provisionManagedFolders();
     }
 
     public static function connect(
@@ -139,7 +143,7 @@ final class MailClient
     }
 
     private static function validateAction(string $action): void
-    { if (!in_array($action,['seen','answered','forwarded'],true)) { throw new InvalidArgumentException('Unknown automatic action.'); } }
+    { if (!in_array($action,['seen'],true)) { throw new InvalidArgumentException('Unknown automatic action.'); } }
 
     private static function validateMode(string $mode): void
     { if (!in_array($mode,[self::MODE_AUTOMATIC,self::MODE_MANUAL],true)) { throw new InvalidArgumentException('Mode must be automatic or manual.'); } }
@@ -168,7 +172,8 @@ final class MailClient
         return $flags;
     }
 
-    private function provisionManagedFolders(): void
+    /** Explicit setup operation; construction and read-only access checks never create folders. */
+    public function provisionManagedFolders(): void
     {
         foreach ($this->managedFolders as $alias => $folder) {
             try { $exists = $this->transport->folderExists($folder); }
@@ -261,22 +266,355 @@ final class MailClient
 
     private function read(string $id): Email
     {
-        $ref = Reference::decode($id,$this->account); $this->selectReference($ref);
+        [$ref, $meta, $headers] = $this->loadHeaders($id, 1048576);
+        $parts = Mime::leaves($meta['BODYSTRUCTURE'] ?? []);
+        $attachments = $this->attachmentsFor($id, $parts);
+        $loaded = null;
+        $body = Body::lazy(function () use ($ref, $parts, &$loaded): Body {
+            if ($loaded !== null) {
+                return $loaded;
+            }
+            $this->selectReference($ref);
+            $text = null;
+            $html = null;
+            $budget = self::MAX_BYTES;
+            foreach ($parts as $part) {
+                if ($part['attachment'] || !in_array($part['type'], ['text/plain', 'text/html'], true)) {
+                    continue;
+                }
+                if ($part['size'] > $budget) {
+                    throw new RuntimeException('Message body exceeds byte limit.');
+                }
+                $raw = $this->transport->part($ref->uid, $part['part'], $budget);
+                $budget -= strlen($raw);
+                $decoded = Mime::decode($raw, $part['encoding'], $part['charset']);
+                if ($part['type'] === 'text/plain') {
+                    $text = ($text ?? '') . $decoded;
+                } else {
+                    $html = ($html ?? '') . $decoded;
+                }
+            }
+            return $loaded = new Body($text, $html);
+        });
+        return Email::received($headers, $body, $attachments, $id, $meta['FLAGS'] ?? []);
+    }
+
+    /**
+     * Read headers, flags and attachment descriptors without fetching body content or setting Seen.
+     *
+     * maxReadBytes bounds charged header/structure bytes; an oversized header is an explicit error.
+     * IDs identify mailbox locations and are not authorization tokens.
+     *
+     * @return array<string,mixed> Scalar metadata; addresses are lists, attachment id is the MIME section.
+     * @throws RuntimeException For missing messages, stale UIDVALIDITY or exhausted byte budgets.
+     * @example $metadata = $client->inspect($id); // $metadata['from'], $metadata['attachments']
+     * @see self::readBody()
+     */
+    public function inspect(string $id, int $maxReadBytes = 262144): array
+    {
+        [$ref, $meta, $headers, $used] = $this->loadHeaders($id, $maxReadBytes);
+        $parts = Mime::leaves($meta['BODYSTRUCTURE'] ?? []);
+        $email = Email::received($headers, new Body(), $this->attachmentsFor($id, $parts), $id, $meta['FLAGS'] ?? []);
+        $addresses = static fn (array $items): array => array_map(
+            static fn (EmailAddress $address): string => $address->getAddress(), $items,
+        );
+        return [
+            'id' => $id,
+            'accountId' => $this->account,
+            'folder' => $ref->folder,
+            'subject' => $email->subject(),
+            'from' => $addresses($email->from()),
+            'to' => $addresses($email->to()),
+            'cc' => $addresses($email->cc()),
+            'bcc' => $addresses($email->bcc()),
+            'replyTo' => $addresses($email->replyTo()),
+            'sender' => $email->sender()?->getAddress(),
+            'messageId' => $email->messageId(),
+            'inReplyTo' => $email->inReplyTo(),
+            'references' => $email->references(),
+            'date' => $email->date()?->format(DATE_ATOM),
+            'flags' => $email->flags(),
+            'size' => (int) ($meta['RFC822.SIZE'] ?? 0),
+            'attachments' => array_map(static fn (Attachment $attachment): array => [
+                'id' => $attachment->part,
+                'filename' => $attachment->filename(),
+                'mediaType' => $attachment->mediaType(),
+                'size' => $attachment->size,
+            ], $email->attachments()),
+            'bytesRead' => $used,
+        ];
+    }
+
+    private function loadHeaders(string $id, int $maxReadBytes): array
+    {
+        if ($maxReadBytes < 64 || $maxReadBytes > 25000000) {
+            throw new InvalidArgumentException('Header read budget must be 64–25000000 bytes.');
+        }
+        $ref = Reference::decode($id, $this->account);
+        $this->selectReference($ref);
         $meta = $this->transport->metadata($ref->uid);
-        if (($meta['UID'] ?? 0) != $ref->uid) { throw new RuntimeException('Message no longer exists.'); }
-        $headers = Headers::parse($this->transport->part($ref->uid,'HEADER',256_000));
-        $text = null; $html = null; $attachments = []; $budget = self::MAX_BYTES;
-        foreach (Mime::leaves($meta['BODYSTRUCTURE'] ?? []) as $part) {
-            if ($part['attachment'] || !in_array($part['type'],['text/plain','text/html'],true)) {
-                $attachments[] = Attachment::remote($part['filename'] ?? 'attachment', $part['type'], $part['size'], $id, $part['part'], $part['encoding'], $part['cid']);
+        if (($meta['UID'] ?? 0) != $ref->uid) {
+            throw new RuntimeException('Message no longer exists: ' . $id);
+        }
+        $used = strlen(json_encode($meta, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+        if ($used >= $maxReadBytes) {
+            throw new RuntimeException('Message structure exceeds header read budget: ' . $id);
+        }
+        $raw = $this->transport->part($ref->uid, 'HEADER', min(256000, $maxReadBytes - $used));
+        return [$ref, $meta, Headers::parse($raw), $used + strlen($raw)];
+    }
+
+    private function attachmentsFor(string $id, array $parts): array
+    {
+        $attachments = [];
+        foreach ($parts as $part) {
+            if ($part['attachment'] || !in_array($part['type'], ['text/plain', 'text/html'], true)) {
+                $attachments[] = Attachment::remote(
+                    $part['filename'] ?? 'attachment', $part['type'], $part['size'],
+                    $id, $part['part'], $part['encoding'], $part['cid'],
+                );
+            }
+        }
+        return $attachments;
+    }
+
+    /**
+     * Search newest UIDs first, inspecting headers only.
+     *
+     * Address fields from/to/cc/bcc/recipients/participants use OR within a field, AND across fields.
+     * since/before use IMAP internal dates; subject is a substring; messageId/inReplyTo are exact.
+     * scope adds another AND group, allowing a fixed application policy plus model-supplied criteria.
+     * A page may be empty while hasMore is true: continue its cursor to scan older UID windows.
+     * The cursor is transient and bound to this client, folder, normalized query and UIDVALIDITY.
+     *
+     * @return array{messages:array,hasMore:bool,nextCursor:?string,bytesRead:int,stopReason:string}
+     * @example $page = $client->search('INBOX', ['participants' => ['contact@example.org']]);
+     * @throws RuntimeException For expired cursors, stale folders or header budget errors.
+     * @see self::inspect()
+     */
+    public function search(
+        string $folder,
+        array $query = [],
+        ?string $cursor = null,
+        int $limit = 20,
+        int $maxReadBytes = 262144,
+    ): array {
+        Headers::validate($folder);
+        if ($folder === '' || $limit < 1 || $limit > 100 || $maxReadBytes < 1024 || $maxReadBytes > 25000000) {
+            throw new InvalidArgumentException('Search requires folder, limit 1–100 and byte budget 1024–25000000.');
+        }
+        $folder = strcasecmp($folder, 'INBOX') === 0 ? 'INBOX' : $folder;
+        $query = SearchQuery::normalize($query);
+        $key = hash('sha256', json_encode([$folder, $query], JSON_THROW_ON_ERROR));
+        $state = $cursor === null ? null : $this->cursorState($cursor, 'search', $key);
+        $status = $this->transport->select($folder);
+        $validity = (int) $status['uidvalidity'];
+        if ($state !== null && $state['validity'] !== $validity) {
+            throw new RuntimeException('Stale search UIDVALIDITY; restart mailbox search.');
+        }
+        if ($state !== null && isset($state['result'])) {
+            return $state['result'];
+        }
+        if (!isset($status['uidnext']) || (int) $status['uidnext'] < 1) {
+            throw new RuntimeException('Mailbox search requires UIDNEXT from EXAMINE: ' . $folder);
+        }
+        $upper = $state['upper'] ?? ((int) $status['uidnext'] - 1);
+        $lower = max(1, $upper - 255);
+        $messages = [];
+        $used = 0;
+        $reason = 'page';
+        if ($upper >= 1) {
+            $uids = $this->transport->search(['uidRange' => [$lower, $upper], 'query' => $query]);
+            $uids = array_values(array_filter($uids, static fn (int $uid): bool => $uid >= $lower && $uid <= $upper));
+            rsort($uids, SORT_NUMERIC);
+            $nextUpper = $lower - 1;
+            foreach ($uids as $uid) {
+                if (count($messages) >= $limit || $maxReadBytes - $used < 1024) {
+                    $nextUpper = $uid;
+                    $reason = $maxReadBytes - $used < 1024 ? 'read_budget' : 'page';
+                    break;
+                }
+                $id = (new Reference($this->account, $folder, $validity, $uid))->encode();
+                $message = $this->inspect($id, $maxReadBytes - $used);
+                $used += $message['bytesRead'];
+                if (SearchQuery::matches($message, $query)) {
+                    $messages[] = $message;
+                }
+            }
+        } else {
+            $nextUpper = 0;
+        }
+        $this->selectReference(new Reference($this->account, $folder, $validity, 0));
+        $more = $nextUpper >= 1;
+        $next = $more ? $this->storeCursor([
+            'kind' => 'search', 'key' => $key, 'validity' => $validity, 'upper' => $nextUpper,
+        ]) : null;
+        $result = ['messages' => $messages, 'hasMore' => $more, 'nextCursor' => $next,
+            'bytesRead' => $used, 'stopReason' => $more ? $reason : 'end'];
+        if ($cursor !== null) {
+            $this->pageCursors[$cursor]['result'] = $result;
+        }
+        return $result;
+    }
+
+    /**
+     * Read a UTF-8 body window, preserving quotes, forwards and signatures.
+     *
+     * Plaintext is preferred; HTML-only messages use a streaming text view. Both the MIME decoder
+     * and body position survive cursor continuation. No complete source body is fetched first.
+     * maxBytes bounds content, not JSON wrapping; callers reserve their own metadata overhead.
+     * A read_budget stop is resumable and never reports EOF. Hard decoder limits throw explicitly.
+     *
+     * @return array{content:string,hasMore:bool,nextCursor:?string,bytesRead:int,stopReason:string}
+     * @example $page = $client->readBody($id); $next = $client->readBody($id, $page['nextCursor']);
+     * @see self::inspect()
+     */
+    public function readBody(
+        string $id,
+        ?string $cursor = null,
+        int $lineCount = 10,
+        int $maxBytes = 8192,
+        int $maxReadBytes = 262144,
+    ): array {
+        if (!$this->transport instanceof PagedTransport) {
+            throw new RuntimeException('Transport does not support partial MIME reads.');
+        }
+        if ($lineCount < 1 || $lineCount > 1000 || $maxBytes < 4 || $maxBytes > 1048576
+            || $maxReadBytes < 1024 || $maxReadBytes > 25000000) {
+            throw new InvalidArgumentException('Invalid paginated body line or byte budget.');
+        }
+        $ref = Reference::decode($id, $this->account);
+        $this->selectReference($ref);
+        $state = $cursor === null ? null : $this->cursorState($cursor, 'body', $id);
+        if ($state !== null && isset($state['result'])) {
+            return $state['result'];
+        }
+        $meta = $this->transport->metadata($ref->uid);
+        if (($meta['UID'] ?? 0) != $ref->uid) {
+            throw new RuntimeException('Message no longer exists: ' . $id);
+        }
+        $structure = json_encode($meta['BODYSTRUCTURE'] ?? [], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
+        $fingerprint = hash('sha256', $structure);
+        $used = strlen($structure);
+        if ($used + 16 >= $maxReadBytes) {
+            throw new RuntimeException('Message structure exceeds body read budget: ' . $id);
+        }
+        if ($state !== null && $state['fingerprint'] !== $fingerprint) {
+            throw new RuntimeException('MIME structure changed during paginated read: ' . $id);
+        }
+        if ($state === null) {
+            $parts = array_values(array_filter(Mime::leaves($meta['BODYSTRUCTURE'] ?? []),
+                static fn (array $part): bool => !$part['attachment'] && in_array($part['type'], ['text/plain', 'text/html'], true)));
+            $plain = array_values(array_filter($parts, static fn (array $part): bool => $part['type'] === 'text/plain'));
+            $parts = $plain ?: array_values(array_filter($parts, static fn (array $part): bool => $part['type'] === 'text/html'));
+            $reader = new BodyReader($parts,
+                fn (string $section, int $offset, int $length): string => $this->transport->readPart($ref->uid, $section, $offset, $length));
+        } else {
+            $reader = $state['reader'];
+        }
+        $page = $reader->page($lineCount, $maxBytes, $maxReadBytes - $used);
+        $page['bytesRead'] += $used;
+        $page['nextCursor'] = $page['hasMore'] ? $this->storeCursor([
+            'kind' => 'body', 'key' => $id, 'fingerprint' => $fingerprint, 'reader' => $reader,
+        ]) : null;
+        if ($cursor !== null) {
+            $this->pageCursors[$cursor]['result'] = $page;
+        }
+        return $page;
+    }
+
+    /**
+     * Extract exactly one attachment, after the caller has authorized its parent message.
+     *
+     * maxBytes limits decoded bytes; maxReadBytes limits charged wire plus decoding bytes.
+     * The caller owns and closes stream. No attachment data is returned in a JSON string.
+     *
+     * @return array{stream:resource,bytesRead:int}
+     * @example $file = $client->downloadAttachment($id, $metadata['attachments'][0]['id']);
+     * @see self::inspect()
+     */
+    public function downloadAttachment(
+        string $id,
+        string $attachmentId,
+        int $maxBytes = 10000000,
+        int $maxReadBytes = 40001024,
+    ): array {
+        if ($maxBytes < 1 || $maxBytes > self::MAX_BYTES || $maxReadBytes < 64 || $maxReadBytes > 100001024) {
+            throw new InvalidArgumentException('Invalid attachment read budget.');
+        }
+        $ref = Reference::decode($id, $this->account);
+        $this->selectReference($ref);
+        $meta = $this->transport->metadata($ref->uid);
+        if (($meta['UID'] ?? 0) != $ref->uid) {
+            throw new RuntimeException('Attachment parent no longer exists: ' . $id);
+        }
+        $used = strlen(json_encode($meta, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+        foreach ($this->attachmentsFor($id, Mime::leaves($meta['BODYSTRUCTURE'] ?? [])) as $attachment) {
+            if ($attachment->part !== $attachmentId) {
                 continue;
             }
-            if ($part['size'] > $budget) { throw new RuntimeException('Message body exceeds byte limit.'); }
-            $raw = $this->transport->part($ref->uid,$part['part'],$budget); $budget -= strlen($raw);
-            $decoded = Mime::decode($raw,$part['encoding'],$part['charset']);
-            if ($part['type'] === 'text/plain') { $text = ($text ?? '') . $decoded; } else { $html = ($html ?? '') . $decoded; }
+            if ($attachment->size + $used >= $maxReadBytes || $attachment->size > $maxBytes * 4 + 1024) {
+                throw new RuntimeException('Attachment exceeds wire read budget: ' . $attachmentId);
+            }
+            $raw = $this->transport->part($ref->uid, $attachmentId, min($maxReadBytes - $used, $maxBytes * 4 + 1024));
+            $bytes = Mime::decode($raw, $attachment->encoding);
+            $used += strlen($raw) + strlen($bytes);
+            if (strlen($bytes) > $maxBytes || $used > $maxReadBytes) {
+                throw new RuntimeException('Attachment exceeds decoded read budget: ' . $attachmentId);
+            }
+            $stream = fopen('php://temp/maxmemory:1048576', 'w+b');
+            if ($stream === false || fwrite($stream, $bytes) !== strlen($bytes) || !rewind($stream)) {
+                if (is_resource($stream)) {
+                    fclose($stream);
+                }
+                throw new RuntimeException('Cannot materialize selected attachment: ' . $attachmentId);
+            }
+            return ['stream' => $stream, 'bytesRead' => $used];
         }
-        return Email::received($headers,new Body($text,$html),$attachments,$id,$meta['FLAGS'] ?? []);
+        throw new InvalidArgumentException('Attachment does not belong to message: ' . $attachmentId);
+    }
+
+    /**
+     * Check existing folders without creating folders, storing flags or appending probe messages.
+     *
+     * Servers without ACL support report unknown write rights (null), never assumed success.
+     * @return array<string,array{read:bool,write:?bool,append:?bool,flags:?bool,reason:?string}>
+     * @example $access = $client->checkAccess(['INBOX', 'Sent', 'Drafts']);
+     * @see self::provisionManagedFolders()
+     */
+    public function checkAccess(array $folders): array
+    {
+        if (!$this->transport instanceof PagedTransport) {
+            throw new RuntimeException('Transport does not support non-mutating access checks.');
+        }
+        $result = [];
+        foreach ($folders as $folder) {
+            if (!is_string($folder) || $folder === '') {
+                throw new InvalidArgumentException('Access check requires nonempty folder names.');
+            }
+            Headers::validate($folder);
+            $result[$folder] = $this->transport->checkAccess($folder);
+        }
+        return $result;
+    }
+
+    private function cursorState(string $cursor, string $kind, string $key): array
+    {
+        $state = $this->pageCursors[$cursor] ?? null;
+        if ($state === null || $state['kind'] !== $kind || $state['key'] !== $key) {
+            throw new InvalidArgumentException('Unknown, expired or mismatched mailbox cursor.');
+        }
+        return $state;
+    }
+
+    private function storeCursor(array $state): string
+    {
+        while (count($this->pageCursors) >= 128) {
+            array_shift($this->pageCursors);
+        }
+        $cursor = bin2hex(random_bytes(16));
+        $this->pageCursors[$cursor] = $state;
+        return $cursor;
     }
 
     /** @return resource Caller owns and closes the returned stream. */
@@ -321,8 +659,6 @@ final class MailClient
     public function saveDraft(Email $email): Email
     {
         $resolved = $email->resolve($this->from,$this->defaults);
-        $action = $resolved->sourceAction() === 'reply' ? 'answered' : 'forwarded';
-        $origin = $this->isAutomatic($action) && $resolved->sourceId() !== null ? $this->read($resolved->sourceId()) : null;
         if ($resolved->id() !== null) { $this->selectReference(Reference::decode($resolved->id(),$this->account)); }
         $files = $this->materialize($resolved); $mime = Mime::build($resolved,$files);
         if (strlen($mime) > self::MAX_BYTES * 2) { throw new RuntimeException('Draft exceeds byte limit.'); }
@@ -363,14 +699,6 @@ final class MailClient
         if (count($matches) !== 1) { throw new RuntimeException('Draft identity is ambiguous or APPEND outcome is unknown; resynchronize.'); }
         $stored = $matches[0];
         if (Mime::fingerprint($stored,$this->materialize($stored)) !== $fingerprint) { throw new RuntimeException('Message-ID content conflict; existing draft was not overwritten.'); }
-        if ($origin !== null) {
-            try {
-                if ($resolved->sourceAction() === 'reply') { $this->markAnswered($origin); }
-                elseif ($resolved->sourceAction() === 'forward') { $this->markForwarded($origin); }
-            } catch (\Throwable $error) {
-                throw new RuntimeException('Draft saved as ' . $stored->id() . ' but automatic source flag failed; retry the same Email.',0,$error);
-            }
-        }
         return $resolved->onServer($stored->id(),$stored->flags());
     }
 
